@@ -289,6 +289,40 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
             }
         }.also(screen::addPreference)
 
+        val debugSwitch = SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_DEBUG_ENABLED
+            title = "Включить debug режим"
+            setDefaultValue(false)
+            summary = if (isDebugEnabled()) {
+                "Включено. Ошибки и шаги извлечения видео сохраняются в настройках."
+            } else {
+                "Выключено."
+            }
+        }.also(screen::addPreference)
+
+        val debugItems = mutableListOf<Preference>()
+
+        fun refreshDebugItemsVisibility() {
+            val enabled = isDebugEnabled()
+            debugItems.forEach { it.isVisible = enabled }
+            debugSwitch.summary = if (enabled) {
+                "Включено. Ошибки и шаги извлечения видео сохраняются в настройках"
+            } else {
+                "Выключено"
+            }
+        }
+
+        debugSwitch.setOnPreferenceChangeListener { _, newValue ->
+            val enabled = newValue as Boolean
+            debugItems.forEach { it.isVisible = enabled }
+            debugSwitch.summary = if (enabled) {
+                "Включено. Ошибки и шаги извлечения видео сохраняются в настройках"
+            } else {
+                "Выключено"
+            }
+            true
+        }
+
         val debugLogViewer = EditTextPreference(screen.context).apply {
             key = PREF_DEBUG_LOG_VIEWER
             title = "Debug лог (нажми, чтобы открыть)"
@@ -313,7 +347,7 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
                 true
             }
             setOnPreferenceChangeListener { _, _ -> false }
-        }.also(screen::addPreference)
+        }.also(screen::addPreference).also(debugItems::add)
 
         val uploadLinkViewer = EditTextPreference(screen.context).apply {
             key = PREF_DEBUG_UPLOAD_URL_VIEWER
@@ -333,9 +367,9 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
                 true
             }
             setOnPreferenceChangeListener { _, _ -> false }
-        }.also(screen::addPreference)
+        }.also(screen::addPreference).also(debugItems::add)
 
-        Preference(screen.context).apply {
+        val uploadButton = Preference(screen.context).apply {
             title = "Выгрузить debug лог на temp.sh"
             summary = "Загрузить текущий лог и получить ссылку"
             setOnPreferenceClickListener {
@@ -366,29 +400,9 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
                 }.start()
                 true
             }
-        }.also(screen::addPreference)
+        }.also(screen::addPreference).also(debugItems::add)
 
-        SwitchPreferenceCompat(screen.context).apply {
-            key = PREF_DEBUG_ENABLED
-            title = "Включить debug лог"
-            setDefaultValue(false)
-            summary = if (isDebugEnabled()) {
-                "Включено. Ошибки и шаги извлечения видео сохраняются в настройках."
-            } else {
-                "Выключено."
-            }
-            setOnPreferenceChangeListener { preference, newValue ->
-                val enabled = newValue as Boolean
-                preference.summary = if (enabled) {
-                    "Включено. Ошибки и шаги извлечения видео сохраняются в настройках."
-                } else {
-                    "Выключено."
-                }
-                true
-            }
-        }.also(screen::addPreference)
-
-        Preference(screen.context).apply {
+        val clearLogButton = Preference(screen.context).apply {
             title = "Очистить debug лог"
             summary = "Удалить сохраненные строки диагностики"
             setOnPreferenceClickListener {
@@ -398,7 +412,9 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
                 Toast.makeText(screen.context, "Debug лог очищен", Toast.LENGTH_SHORT).show()
                 true
             }
-        }.also(screen::addPreference)
+        }.also(screen::addPreference).also(debugItems::add)
+
+        refreshDebugItemsVisibility()
     }
 
     override fun videoListParse(response: Response): List<Video> {
