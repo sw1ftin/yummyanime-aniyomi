@@ -10,6 +10,7 @@ import android.util.Base64
 import android.util.Log
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
@@ -222,6 +223,72 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
             }
         }.also(screen::addPreference)
 
+        ListPreference(screen.context).apply {
+            key = PREF_TRANSLATION_MODE
+            title = "Режим переводов"
+            entries = TRANSLATION_MODE_OPTIONS.map { it.first }.toTypedArray()
+            entryValues = TRANSLATION_MODE_OPTIONS.map { it.second }.toTypedArray()
+            setDefaultValue(TRANSLATION_MODE_ALL)
+            value = getTranslationMode()
+            summary = TRANSLATION_MODE_OPTIONS.firstOrNull { it.second == value }?.first ?: TRANSLATION_MODE_OPTIONS.first().first
+            setOnPreferenceChangeListener { preference, newValue ->
+                preference.summary = TRANSLATION_MODE_OPTIONS.firstOrNull { it.second == newValue }?.first
+                    ?: TRANSLATION_MODE_OPTIONS.first().first
+                true
+            }
+        }.also(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_DUBBING_PRIORITY
+            title = "Предпочитаемые озвучки (через запятую)"
+            summary = getDubbingPriority().joinToString(", ").ifBlank { "Не задан" }
+            dialogTitle = title
+            setOnBindEditTextListener {
+                it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            setOnPreferenceChangeListener { preference, newValue ->
+                val parsed = (newValue as String).split(',', ';', '\n')
+                    .map(String::trim)
+                    .filter(String::isNotBlank)
+                    .distinct()
+                preference.summary = parsed.joinToString(", ").ifBlank { "Не задан" }
+                true
+            }
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_PREFERRED_QUALITY
+            title = "Предпочитаемое качество"
+            entries = PREFERRED_QUALITY_OPTIONS.map { it.first }.toTypedArray()
+            entryValues = PREFERRED_QUALITY_OPTIONS.map { it.second }.toTypedArray()
+            setDefaultValue("")
+            value = getPreferredQuality().orEmpty()
+            summary = PREFERRED_QUALITY_OPTIONS.firstOrNull { it.second == value }?.first ?: PREFERRED_QUALITY_OPTIONS.first().first
+            setOnPreferenceChangeListener { preference, newValue ->
+                preference.summary = PREFERRED_QUALITY_OPTIONS.firstOrNull { it.second == newValue }?.first
+                    ?: PREFERRED_QUALITY_OPTIONS.first().first
+                true
+            }
+        }.also(screen::addPreference)
+
+        EditTextPreference(screen.context).apply {
+            key = PREF_EXCLUDED_DUBBINGS
+            title = "Список озвучек для исключения (через запятую)"
+            summary = getExcludedDubbings().joinToString(", ").ifBlank { "Не задан" }
+            dialogTitle = title
+            setOnBindEditTextListener {
+                it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            setOnPreferenceChangeListener { preference, newValue ->
+                val parsed = (newValue as String).split(',', ';', '\n')
+                    .map(String::trim)
+                    .filter(String::isNotBlank)
+                    .distinct()
+                preference.summary = parsed.joinToString(", ").ifBlank { "Не задан" }
+                true
+            }
+        }.also(screen::addPreference)
+
         val debugLogViewer = EditTextPreference(screen.context).apply {
             key = PREF_DEBUG_LOG_VIEWER
             title = "Debug лог (нажми, чтобы открыть)"
@@ -346,8 +413,37 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
 
         val anime = response.asJsonObject().optJSONObject("response") ?: return emptyList()
         val allVideos = parseVideoEntries(anime.optJSONArray("videos"))
+        val excludedDubbings = getExcludedDubbings()
+        val priorityList = getDubbingPriority()
+        val preferredQuality = getPreferredQuality()
+        val translationMode = getTranslationMode()
+
+        fun matchesConfiguredDubbing(dubbing: String?, configured: String): Boolean {
+            if (dubbing.isNullOrBlank() || configured.isBlank()) return false
+            val normalizedDubbing = dubbing.normalizedDubbingName()
+            val normalizedConfigured = configured.normalizedDubbingName()
+            return normalizedDubbing.contains(normalizedConfigured) || normalizedConfigured.contains(normalizedDubbing)
+        }
+
+        fun isSubtitle(dubbing: String?): Boolean {
+            val normalized = dubbing?.lowercase(Locale.ROOT) ?: return false
+            return normalized.contains("субтит") || normalized.contains("sub")
+        }
+
         val matchingVideos = allVideos
             .filter { it.number == requestedEpisode }
+            .filter { entry ->
+                when (translationMode) {
+                    TRANSLATION_MODE_DUBBING -> !isSubtitle(entry.dubbing)
+                    TRANSLATION_MODE_SUBTITLES -> isSubtitle(entry.dubbing)
+                    else -> true
+                }
+            }
+            .filter { entry ->
+                excludedDubbings.isEmpty() ||
+                    entry.dubbing == null ||
+                    excludedDubbings.none { matchesConfiguredDubbing(entry.dubbing, it) }
+            }
             .sortedWith(
                 compareBy<YummyVideoEntry> { providerPriority(it.player) }
                     .thenBy { it.index }
@@ -360,15 +456,37 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
             )
         }
 
-        val extracted = mutableListOf<Video>()
-        matchingVideos.forEach { entry ->
-            val labelPrefix = buildString {
-                append(entry.player)
-                entry.dubbing?.takeIf(String::isNotBlank)?.let {
-                    append(" - ")
-                    append(it)
-                }
-            }
+        data class VideoCandidate(
+            val video: Video,
+            val dubbing: String?,
+            val sourceOrder: Int,
+            val videoOrder: Int,
+            val labelPrefix: String,
+            val baseQuality: String,
+            val qualityRank: Int,
+        )
+
+        fun baseQuality(label: String): String = label.substringAfterLast(" - ").substringBefore(' ')
+
+        fun normalizeQuality(value: String?): String? {
+            val normalized = value?.trim()?.lowercase(Locale.ROOT)?.ifBlank { null } ?: return null
+            return if (normalized.all(Char::isDigit)) "${normalized}p" else normalized
+        }
+
+        fun qualityRank(value: String?): Int = normalizeQuality(value)
+            ?.substringBefore('p')
+            ?.toIntOrNull()
+            ?: 0
+
+        fun priorityIndex(dubbing: String?): Int {
+            if (dubbing.isNullOrBlank()) return Int.MAX_VALUE
+            val idx = priorityList.indexOfFirst { matchesConfiguredDubbing(dubbing, it) }
+            return if (idx >= 0) idx else Int.MAX_VALUE
+        }
+
+        val extracted = mutableListOf<VideoCandidate>()
+        matchingVideos.forEachIndexed { sourceOrder, entry ->
+            val labelPrefix = entry.dubbing?.takeIf(String::isNotBlank) ?: "Без озвучки"
 
             when {
                 entry.player.contains("Kodik", ignoreCase = true) -> {
@@ -379,7 +497,18 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
                             labelPrefix = labelPrefix,
                         )
                     }.onSuccess { videos ->
-                        extracted += videos
+                        val extractedVideos = videos.mapIndexed { videoOrder, video ->
+                            VideoCandidate(
+                                video = video,
+                                dubbing = entry.dubbing,
+                                sourceOrder = sourceOrder,
+                                videoOrder = videoOrder,
+                                labelPrefix = labelPrefix,
+                                baseQuality = normalizeQuality(baseQuality(video.quality)).orEmpty(),
+                                qualityRank = qualityRank(baseQuality(video.quality)),
+                            )
+                        }
+                        extracted += extractedVideos
                         if (videos.isEmpty()) {
                             logE("Kodik extractor returned empty list. iframe=${entry.iframeUrl}")
                         }
@@ -393,12 +522,59 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
             }
         }
 
-        val result = extracted
-            .distinctBy { Triple(it.url, it.quality, it.videoUrl) }
-            .ifEmpty { emptyList() }
-        if (result.isEmpty()) {
-            logE("No available videos after extraction for episode=\"$requestedEpisode\"")
+        val normalizedPreferredQuality = normalizeQuality(preferredQuality)
+        val maxQualityRank = qualityRank(normalizedPreferredQuality).takeIf { it > 0 }
+        val selectedQualityRank = maxQualityRank?.let { maxRank ->
+            extracted
+                .asSequence()
+                .map { it.qualityRank }
+                .filter { it in 1..maxRank }
+                .maxOrNull()
         }
+        val selected = if (maxQualityRank != null) {
+            val preferred = selectedQualityRank?.let { rank -> extracted.filter { it.qualityRank == rank } }.orEmpty()
+            preferred.ifEmpty {
+                logE("Preferred quality cap not found: $preferredQuality")
+                extracted
+            }
+        } else {
+            extracted
+        }
+
+        val result = selected
+            .sortedWith { a, b ->
+                val priorityCompare = priorityIndex(a.dubbing).compareTo(priorityIndex(b.dubbing))
+                if (priorityCompare != 0) return@sortedWith priorityCompare
+
+                val sourceCompare = a.sourceOrder.compareTo(b.sourceOrder)
+                if (sourceCompare != 0) return@sortedWith sourceCompare
+
+                a.videoOrder.compareTo(b.videoOrder)
+            }
+            .map {
+                if (selectedQualityRank != null && it.qualityRank == selectedQualityRank) {
+                    Video(
+                        it.video.url,
+                        it.labelPrefix,
+                        it.video.videoUrl,
+                        it.video.headers,
+                        it.video.subtitleTracks,
+                        it.video.audioTracks,
+                    )
+                } else {
+                    it.video
+                }
+            }
+            .distinctBy { Triple(it.url, it.quality, it.videoUrl) }
+            .let {
+                if (it.isEmpty()) {
+                    logE("No available videos after extraction for episode=\"$requestedEpisode\"")
+                    emptyList()
+                } else {
+                    it
+                }
+            }
+
         return result
     }
 
@@ -554,6 +730,34 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
 
     private fun isDebugEnabled(): Boolean {
         return preferences.getBoolean(PREF_DEBUG_ENABLED, false)
+    }
+
+    private fun getDubbingPriority(): List<String> {
+        val raw = preferences.getString(PREF_DUBBING_PRIORITY, null)
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',', ';', '\n')
+            .map { it.trim() }
+            .filter(String::isNotBlank)
+            .distinct()
+    }
+
+    private fun getPreferredQuality(): String? {
+        return preferences.getString(PREF_PREFERRED_QUALITY, null)?.trim()?.ifBlank { null }
+    }
+
+    private fun getExcludedDubbings(): List<String> {
+        val raw = preferences.getString(PREF_EXCLUDED_DUBBINGS, null)
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',', ';', '\n')
+            .map { it.trim() }
+            .filter(String::isNotBlank)
+            .distinct()
+    }
+
+    private fun getTranslationMode(): String {
+        return preferences.getString(PREF_TRANSLATION_MODE, TRANSLATION_MODE_ALL)
+            ?.takeIf { mode -> TRANSLATION_MODE_OPTIONS.any { it.second == mode } }
+            ?: TRANSLATION_MODE_ALL
     }
 
     private fun getDebugLogText(): String {
@@ -732,8 +936,29 @@ class YummyAnime : AnimeHttpSource(), ConfigurableAnimeSource {
         private const val PREF_DEBUG_LOG_VIEWER = "debug_log_viewer"
         private const val PREF_DEBUG_UPLOAD_URL = "debug_upload_url"
         private const val PREF_DEBUG_UPLOAD_URL_VIEWER = "debug_upload_url_viewer"
+        private const val PREF_DUBBING_PRIORITY = "dubbing_priority"
+        private const val PREF_PREFERRED_QUALITY = "preferred_quality"
+        private const val PREF_EXCLUDED_DUBBINGS = "excluded_dubbings"
+        private const val PREF_TRANSLATION_MODE = "translation_mode"
+        private const val TRANSLATION_MODE_ALL = "all"
+        private const val TRANSLATION_MODE_DUBBING = "dubbing"
+        private const val TRANSLATION_MODE_SUBTITLES = "subtitles"
         private const val DEBUG_LOG_MAX_LINES = 300
         private const val DEBUG_LOG_MAX_CHARS = 40_000
+
+        private val TRANSLATION_MODE_OPTIONS = arrayOf(
+            "Озвучки и субтитры" to TRANSLATION_MODE_ALL,
+            "Только озвучки" to TRANSLATION_MODE_DUBBING,
+            "Только субтитры" to TRANSLATION_MODE_SUBTITLES,
+        )
+
+        private val PREFERRED_QUALITY_OPTIONS = arrayOf(
+            "Не задано" to "",
+            "1080p" to "1080p",
+            "720p" to "720p",
+            "480p" to "480p",
+            "360p" to "360p",
+        )
 
         private val STATUS_OPTIONS = arrayOf(
             "All" to "",
@@ -1168,6 +1393,14 @@ private fun String.parseAliases(): List<String> {
         .map { it.trim() }
         .filter(String::isNotBlank)
         .distinct()
+}
+
+private fun String.normalizedDubbingName(): String {
+    return lowercase(Locale.ROOT)
+        .replace('ё', 'е')
+        .replace("озвучка", "")
+        .replace("субтитры", "")
+        .filter(Char::isLetterOrDigit)
 }
 
 private fun normalizeUrl(value: String): String {
